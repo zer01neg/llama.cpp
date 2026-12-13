@@ -12,6 +12,11 @@ struct llama_cparams {
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;
     uint32_t n_ubatch;
+    // Q4 split ubatch: prompt processing and token generation want opposite ubatch sizes.
+    // decode is fastest with a ubatch small enough for the MoE expert cache to run inside the CUDA graph,
+    // while prompt processing wants the largest ubatch that fits so it launches few graphs.
+    // 0 = disabled, use n_ubatch for both.
+    uint32_t n_ubatch_pp;
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots

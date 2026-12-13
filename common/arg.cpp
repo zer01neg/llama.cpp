@@ -1671,6 +1671,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
+        {"--ubatch-pp"}, "N",
+        "physical batch size for prompt processing only, leaving -ub for token generation\n"
+        "prompt processing is launch-bound and wants a large value, token generation wants a small one\n"
+        "(default: 0 = use -ub for both)",
+        [](common_params & params, int value) {
+            params.n_ubatch_pp = value;
+        }
+    ).set_env("LLAMA_ARG_UBATCH_PP"));
+    add_opt(common_arg(
         {"--keep"}, "N",
         string_format("number of tokens to keep from the initial prompt (default: %d, -1 = all)", params.n_keep),
         [](common_params & params, int value) {

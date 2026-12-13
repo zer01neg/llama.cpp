@@ -361,6 +361,30 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // Q4 split ubatch: the prompt graph wants a large ubatch (few graph launches, better tensor core use),
+    // the token graph wants a small one (the MoE expert cache then runs inside the CUDA graph).
+    // 0 keeps the single-ubatch behaviour of upstream.
+    cparams.n_ubatch_pp = params.n_ubatch_pp;
+    if (cparams.n_ubatch_pp != 0) {
+        cparams.n_ubatch_pp = std::min(cparams.n_batch, cparams.n_ubatch_pp);
+        // never below the decode ubatch, otherwise the split only ever slows the prompt down
+        cparams.n_ubatch_pp = std::max(cparams.n_ubatch_pp, cparams.n_ubatch);
+    }
+
+    // split_equal() asserts n_ubatch > n_keep_tail, and n_keep_tail is the speculative rollback depth + 1,
+    // so a small -ub with MTP drafting aborts. Lift the ubatch to the smallest value that satisfies it.
+    if (cparams.n_rs_seq > 0 && cparams.n_ubatch <= cparams.n_rs_seq + 1) {
+        const uint32_t n_ubatch_min = cparams.n_rs_seq + 2;
+        if (n_ubatch_min <= cparams.n_batch) {
+            LLAMA_LOG_WARN("%s: n_ubatch = %u is below the speculative rollback depth, raising to %u\n",
+                    __func__, cparams.n_ubatch, n_ubatch_min);
+            cparams.n_ubatch = n_ubatch_min;
+            if (cparams.n_ubatch_pp != 0 && cparams.n_ubatch_pp < n_ubatch_min) {
+                cparams.n_ubatch_pp = n_ubatch_min;
+            }
+        }
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -831,7 +855,9 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    // reserve for the larger of the two ubatches, so a prompt-sized ubatch never outgrows the buffer
+    const uint32_t n_ubatch_res = std::max(cparams.n_ubatch, cparams.n_ubatch_pp);
+    const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_res);
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1107,7 +1133,8 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_ubatch_res = std::max(cparams.n_ubatch, cparams.n_ubatch_pp);
+        const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_res);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -2279,6 +2306,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    // Q4 split ubatch: a batch larger than the decode ubatch is prompt processing, and prompt processing is
+    // heavily launch-bound, so give it the bigger ubatch. Token generation keeps the small one that lets the
+    // MoE expert cache run inside the CUDA graph. A no-op unless --ubatch-pp was given.
+    const uint32_t n_ubatch = (cparams.n_ubatch_pp > cparams.n_ubatch && n_tokens_all > cparams.n_ubatch)
+            ? cparams.n_ubatch_pp : cparams.n_ubatch;
+
+    LLAMA_LOG_DEBUG("%s: n_tokens_all = %u, n_ubatch = %u (tg %u, pp %u)\n",
+            __func__, n_tokens_all, n_ubatch, cparams.n_ubatch, cparams.n_ubatch_pp);
+
     if (output_all) {
         // require that all tokens are output
         if (n_outputs_all != n_tokens_all) {
@@ -2301,15 +2337,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // a span cannot be split over two ubatches
-    if (output_all && balloc->has_spans() && n_tokens_all > cparams.n_ubatch) {
+    if (output_all && balloc->has_spans() && n_tokens_all > n_ubatch) {
         LLAMA_LOG_ERROR("%s: a batch with spans is read in one pass, n_tokens = %u > n_ubatch = %u, increase n_ubatch (-ub)\n",
-                __func__, n_tokens_all, cparams.n_ubatch);
+                __func__, n_tokens_all, n_ubatch);
         return -1;
     }
 
-    if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
+    if (!cparams.causal_attn && n_tokens_all > n_ubatch) {
         LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
-                __func__, cparams.n_ubatch, n_tokens_all);
+                __func__, n_ubatch, n_tokens_all);
         return -1;
     }
 
@@ -2339,7 +2375,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -4514,6 +4550,7 @@ llama_context_params llama_context_default_params() {
         /*.n_ctx                       =*/ 512,
         /*.n_batch                     =*/ 2048,
         /*.n_ubatch                    =*/ 512,
+        /*.n_ubatch_pp                 =*/ 0,
         /*.n_seq_max                   =*/ 1,
         /*.n_rs_seq                    =*/ 0,
         /*.n_outputs_max               =*/ 0,
